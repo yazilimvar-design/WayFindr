@@ -1,0 +1,208 @@
+# Türkiye offline map data: vector map, place search index and road-safety data, rebuilt monthly from OpenStreetMap.
+#
+# Cuts Turkey (bbox 25.6,35.8,44.9,42.2, zoom 0-14) out of the newest daily Protomaps basemap
+# build (https://build.protomaps.com, ODbL OpenStreetMap data) with `pmtiles extract`, and
+# publishes it as a release asset:
+#   - release tr-map-YYYYMMDD : tr-YYYYMMDD.pmtiles + manifest.json
+#   - release tr-map-latest   : manifest.json only, pointing at the newest dated file
+# It also builds the offline search index (tr-search-YYYYMMDD.sqlite, SQLite + FTS4: named POIs,
+# il/ilçe/mahalle/köy, streets, with the containing ilçe/il) from the Geofabrik Türkiye OSM extract
+# with .github/scripts/tr_search.py, uploads it to the same dated release and lists it under
+# "search" in manifest.json. When the newest map is already published but has no search index (or
+# force_search is set), only the index is built and added.
+# And the road-safety data (tr-safety-YYYYMMDD.bin: speed cameras, bumps, speed limits, fuel stations; a few MB) from the
+# same OSM extract with .github/scripts/tr_safety.py, listed under "safety" in manifest.json. Manual run with only_safety: rebuilds just this file for the already published map.
+# Clients read
+#   https://github.com/<repo>/releases/download/tr-map-latest/manifest.json
+# to find the newest map, its date and size. No secrets are used: only the job's GITHUB_TOKEN.
+name: Türkiye çevrimdışı harita
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/tr-map.yml", ".github/scripts/**"]
+  schedule:
+    - cron: "17 3 3 * *"   # monthly, 3rd day 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      force_search:
+        description: "Arama dizinini yeniden oluştur (harita yayımlanmış olsa da)"
+        type: boolean
+        default: false
+      only_safety:
+        description: "Yalnız radar/kasis/hız sınırı/benzinlik verisini yenile (yeni harita çıkarma)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tr-map
+  cancel-in-progress: false
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      PUBLIC: yazilimvar-design/WayFindr     # the name clients know; every address in manifest.json uses it, whatever this repo is called now
+      BBOX: "25.6,35.8,44.9,42.2"
+      MAXZOOM: "14"
+      PMTILES_VERSION: "1.31.2"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: pmtiles CLI
+        run: |
+          if curl -fsSL -o pmtiles.tgz "https://github.com/protomaps/go-pmtiles/releases/download/v${PMTILES_VERSION}/go-pmtiles_${PMTILES_VERSION}_Linux_x86_64.tar.gz"; then
+            tar xzf pmtiles.tgz pmtiles
+          else
+            GOBIN="$PWD" go install "github.com/protomaps/go-pmtiles@v${PMTILES_VERSION}" && mv go-pmtiles pmtiles
+          fi
+          ./pmtiles version
+
+      - name: Newest Protomaps build
+        id: src
+        run: |
+          if [ "${{ inputs.only_safety }}" = "true" ]; then
+            # The map that is already out stays; only the safety file of its release is rebuilt.
+            DATE=$(curl -fsSL "https://github.com/$REPO/releases/download/tr-map-latest/manifest.json" | jq -r .date)
+            [[ "$DATE" =~ ^[0-9]{8}$ ]]
+            { echo "key=$DATE.pmtiles"; echo "date=$DATE"; echo "skip=1"; echo "search_skip=1"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          KEY=$(curl -fsSL https://build-metadata.protomaps.dev/builds.json | jq -r '[.[] | select(.key | test("^[0-9]{8}\\.pmtiles$"))] | sort_by(.key) | last | .key')
+          DATE=${KEY%.pmtiles}
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+          echo "date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "Source: https://build.protomaps.com/$KEY"
+          if gh release view "tr-map-$DATE" -R "$REPO" >/dev/null 2>&1; then
+            echo "tr-map-$DATE already published"; echo "skip=1" >> "$GITHUB_OUTPUT"
+            if gh release view "tr-map-$DATE" -R "$REPO" --json assets --jq '.assets[].name' | grep -q '^tr-search-' \
+               && [ "${{ inputs.force_search }}" != "true" ]; then
+              echo "search index already published"; echo "search_skip=1" >> "$GITHUB_OUTPUT"
+            fi
+            if gh release view "tr-map-$DATE" -R "$REPO" --json assets --jq '.assets[].name' | grep -q '^tr-safety-'; then
+              echo "safety data already published"; echo "safety_skip=1" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Extract Türkiye
+        if: steps.src.outputs.skip != '1'
+        run: |
+          ./pmtiles extract "https://build.protomaps.com/${{ steps.src.outputs.key }}" "tr-${{ steps.src.outputs.date }}.pmtiles" \
+            --bbox="$BBOX" --maxzoom="$MAXZOOM" --download-threads=8
+          ./pmtiles show "tr-${{ steps.src.outputs.date }}.pmtiles"
+          ls -l tr-*.pmtiles
+
+      - name: OSM extract (Geofabrik Türkiye)
+        if: steps.src.outputs.search_skip != '1' || steps.src.outputs.safety_skip != '1'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq osmium-tool
+          pip install --quiet osmium==4.3.2 shapely==2.2.0
+          curl -fsSL -o turkey.osm.pbf https://download.geofabrik.de/europe/turkey-latest.osm.pbf
+          ls -l turkey.osm.pbf
+
+      - name: Road-safety data (cameras, bumps, limits, fuel)
+        id: safety
+        if: steps.src.outputs.safety_skip != '1'
+        continue-on-error: true      # a bad safety file must never stop the map and search from being published
+        run: |
+          set -euo pipefail
+          osmium tags-filter turkey.osm.pbf w/maxspeed w/maxspeed:forward nw/amenity=fuel n/highway=speed_camera n/traffic_calming \
+            -o safety.osm.pbf --overwrite
+          FDATE=$(date -u +%Y%m%d)
+          python3 .github/scripts/tr_safety.py safety.osm.pbf "tr-safety-$FDATE.bin" "$FDATE" | tee safety.txt
+          rm -f safety.osm.pbf
+          # Sanity: Türkiye has thousands of each; a nearly empty file means the extract or the script broke.
+          . ./safety.txt
+          [ "$cameras" -ge 200 ] && [ "$bumps" -ge 2000 ] && [ "$fuel" -ge 3000 ] && [ "$ways" -ge 20000 ]
+          { echo "date=$FDATE"; cat safety.txt; echo "file=tr-safety-$FDATE.bin"; } >> "$GITHUB_OUTPUT"
+
+      - name: Search index (OSM → SQLite FTS4)
+        id: search
+        if: steps.src.outputs.search_skip != '1'
+        run: |
+          # Every named object (+ the nodes/ways it is made of, so boundaries and areas stay whole).
+          osmium tags-filter turkey.osm.pbf nwr/name nwr/name:tr -o named.osm.pbf --overwrite
+          ls -l named.osm.pbf
+          SDATE=$(date -u +%Y%m%d)
+          python3 .github/scripts/tr_search.py named.osm.pbf "tr-search-$SDATE.sqlite" "$SDATE"
+          echo "file=tr-search-$SDATE.sqlite" >> "$GITHUB_OUTPUT"
+          echo "date=$SDATE" >> "$GITHUB_OUTPUT"
+          echo "entries=$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT v FROM meta WHERE k=?", ("entries",)).fetchone()[0])' "tr-search-$SDATE.sqlite")" >> "$GITHUB_OUTPUT"
+          rm -f turkey.osm.pbf named.osm.pbf
+
+      - name: Publish release
+        if: steps.src.outputs.skip != '1' || steps.src.outputs.search_skip != '1' || steps.safety.outputs.file != ''
+        run: |
+          DATE=${{ steps.src.outputs.date }}
+          FILE="tr-$DATE.pmtiles"
+          TAG="tr-map-$DATE"
+          if [ "${{ steps.src.outputs.skip }}" = "1" ]; then
+            # Map already out: start from its published manifest, only the search part changes.
+            gh release download "$TAG" -R "$REPO" -p manifest.json -O base.json --clobber
+          else
+            SIZE=$(stat -c %s "$FILE")
+            SHA=$(sha256sum "$FILE" | cut -d' ' -f1)
+            URL="https://github.com/$PUBLIC/releases/download/$TAG/$FILE"
+            jq -n --arg date "$DATE" --arg file "$FILE" --arg url "$URL" --arg sha "$SHA" \
+                  --arg bbox "$BBOX" --argjson size "$SIZE" --argjson maxzoom "$MAXZOOM" \
+                  --arg source "https://build.protomaps.com/${{ steps.src.outputs.key }}" \
+              '{version:1, date:$date, file:$file, url:$url, size:$size, sha256:$sha, bbox:$bbox, maxzoom:$maxzoom, source:$source,
+                attribution:"© OpenStreetMap contributors, Protomaps"}' > base.json
+          fi
+          SFILE="${{ steps.search.outputs.file }}"
+          if [ -n "$SFILE" ] && [ -s "$SFILE" ]; then
+            jq --arg file "$SFILE" --arg url "https://github.com/$PUBLIC/releases/download/$TAG/$SFILE" \
+               --argjson size "$(stat -c %s "$SFILE")" --arg sha "$(sha256sum "$SFILE" | cut -d' ' -f1)" \
+               --arg date "${{ steps.search.outputs.date }}" --argjson entries "${{ steps.search.outputs.entries }}" \
+               '.search = {file:$file, url:$url, size:$size, sha256:$sha, date:$date, entries:$entries,
+                           source:"https://download.geofabrik.de/europe/turkey-latest.osm.pbf"}' base.json > manifest.json
+          else
+            SFILE=""
+            cp base.json manifest.json
+          fi
+          RFILE="${{ steps.safety.outputs.file }}"
+          if [ -n "$RFILE" ] && [ -s "$RFILE" ]; then
+            jq --arg file "$RFILE" --arg url "https://github.com/$PUBLIC/releases/download/$TAG/$RFILE" \
+               --argjson size "$(stat -c %s "$RFILE")" --arg sha "$(sha256sum "$RFILE" | cut -d' ' -f1)" \
+               --arg date "${{ steps.safety.outputs.date }}" \
+               --argjson counts '{"cameras":${{ steps.safety.outputs.cameras || 0 }},"bumps":${{ steps.safety.outputs.bumps || 0 }},"fuel":${{ steps.safety.outputs.fuel || 0 }},"ways":${{ steps.safety.outputs.ways || 0 }}}' \
+               '.safety = {file:$file, url:$url, size:$size, sha256:$sha, date:$date,
+                           source:"https://download.geofabrik.de/europe/turkey-latest.osm.pbf"} + $counts' manifest.json > with-safety.json
+            mv with-safety.json manifest.json
+          else
+            RFILE=""
+          fi
+          cat manifest.json
+          if [ "${{ steps.src.outputs.skip }}" = "1" ]; then
+            gh release upload "$TAG" ${SFILE:+"$SFILE"} ${RFILE:+"$RFILE"} manifest.json -R "$REPO" --clobber
+          else
+            NOTES="Türkiye çevrimdışı vektör harita (Protomaps basemap $DATE, zoom 0-$MAXZOOM, bbox $BBOX) ve arama dizini, radar/kasis/hız sınırı/benzinlik verisi (Geofabrik OSM). Veri: © OpenStreetMap katkıcıları (ODbL)."
+            gh release create "$TAG" "$FILE" ${SFILE:+"$SFILE"} ${RFILE:+"$RFILE"} manifest.json -R "$REPO" --title "Türkiye haritası $DATE" --notes "$NOTES" --latest=false
+          fi
+          # Stable pointer: tr-map-latest carries only the manifest of the newest file.
+          if ! gh release view tr-map-latest -R "$REPO" >/dev/null 2>&1; then
+            gh release create tr-map-latest -R "$REPO" --title "Türkiye haritası (en yeni)" \
+              --notes "manifest.json en yeni tr-map-YYYYMMDD sürümünü gösterir." --latest=false
+          fi
+          gh release upload tr-map-latest manifest.json -R "$REPO" --clobber
+          # Only now, with the pointer on the new files, the search/safety files they replaced go.
+          if [ "${{ steps.src.outputs.skip }}" = "1" ]; then
+            for NEW in $SFILE $RFILE; do
+              KIND=$(echo "$NEW" | grep -oE '^tr-[a-z]+-')
+              gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' | grep "^$KIND" | grep -vx "$NEW" \
+                | while read -r a; do gh release delete-asset "$TAG" "$a" -R "$REPO" --yes; done
+            done
+          fi
+
+      - name: Keep the 3 newest dated maps
+        if: steps.src.outputs.skip != '1'
+        run: |
+          gh release list -R "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^tr-map-[0-9]{8}$' | sort -r | tail -n +4 \
+            | while read -r t; do gh release delete "$t" -R "$REPO" --yes --cleanup-tag; done
