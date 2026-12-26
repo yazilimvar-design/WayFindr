@@ -206,3 +206,13 @@ jobs:
           gh release list -R "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
             | grep -E '^tr-map-[0-9]{8}$' | sort -r | tail -n +4 \
             | while read -r t; do gh release delete "$t" -R "$REPO" --yes --cleanup-tag; done
+
+      # In a public repo GitHub switches a scheduled job off after 60 days without a commit: one commit for every new publication keeps it on.
+      - name: Record the published version
+        run: |
+          gh release download tr-map-latest -R "$REPO" -p manifest.json -O son-surum.json --clobber
+          git add son-surum.json
+          if git diff --cached --quiet; then echo "nothing new"; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Harita verisi $(jq -r .date son-surum.json)"
+          git push -q origin HEAD:main
