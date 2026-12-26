@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "date": "20261226",
+  "file": "tr-20261226.pmtiles",
+  "url": "https://github.com/yazilimvar-design/WayFindr/releases/download/tr-map-20261226/tr-20261226.pmtiles",
+  "size": 861392404,
+  "sha256": "f88ec1ea30ebfe9c8b58447b4162707fc79a1bde35e5996d68c553ce7391bca2",
+  "bbox": "25.6,35.8,44.9,42.2",
+  "maxzoom": 14,
+  "source": "https://build.protomaps.com/20261226.pmtiles",
+  "attribution": "© OpenStreetMap contributors, Protomaps",
+  "search": {
+    "file": "tr-search-20261226.sqlite",
+    "url": "https://github.com/yazilimvar-design/WayFindr/releases/download/tr-map-20261226/tr-search-20261226.sqlite",
+    "size": 47312896,
+    "sha256": "76196086e9b7c616ced1e1f454d1dac0c6f8356e0ae4a9d7c78a30415aa70b8a",
+    "date": "20261226",
+    "entries": 644738,
+    "source": "https://download.geofabrik.de/europe/turkey-latest.osm.pbf"
+  },
+  "safety": {
+    "file": "tr-safety-20261226.bin",
+    "url": "https://github.com/yazilimvar-design/WayFindr/releases/download/tr-map-20261226/tr-safety-20261226.bin",
+    "size": 1774715,
+    "sha256": "60e45fdac278ca7f1c73c2bfe35ebe7c04cfc0608680a78990f0cd40ec4ded1b",
+    "date": "20261226",
+    "source": "https://download.geofabrik.de/europe/turkey-latest.osm.pbf",
+    "cameras": 798,
+    "bumps": 6028,
+    "fuel": 12141,
+    "ways": 66418
+  }
+}
